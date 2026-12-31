@@ -1,0 +1,99 @@
+name: pglab
+
+x-image: &image
+  image: pglab-postgres:16
+  build: ./docker
+
+x-env: &env
+  POSTGRES_PASSWORD: lab_password
+  REPLICATION_PASSWORD: lab_repl_password
+  POSTGRES_DB: shop
+  PGDATA: /var/lib/postgresql/data
+
+x-health: &health
+  test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+  interval: 2s
+  retries: 60
+
+services:
+  primary:
+    <<: *image
+    environment: *env
+    command:
+      - postgres
+      - -c
+      # "logical" also covers everything physical replication needs.
+      - wal_level=logical
+      - -c
+      - max_wal_senders=5
+      - -c
+      - max_slot_wal_keep_size=1GB
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=pgbackrest --stanza=lab archive-push %p
+    ports: ["127.0.0.1:55432:5432"]
+    volumes:
+      - primary-data:/var/lib/postgresql/data
+      - backup-repo:/var/lib/pgbackrest
+    healthcheck: *health
+
+  replica:
+    <<: *image
+    environment: *env
+    user: postgres
+    entrypoint: ["/usr/local/bin/replica-entrypoint.sh"]
+    command:
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=pgbackrest --stanza=lab archive-push %p
+    ports: ["127.0.0.1:55433:5432"]
+    volumes:
+      - replica-data:/var/lib/postgresql/data
+      - backup-repo:/var/lib/pgbackrest
+    healthcheck: *health
+    depends_on:
+      primary:
+        condition: service_healthy
+
+  pgbouncer:
+    <<: *image
+    environment:
+      POSTGRES_PASSWORD: lab_password
+      DB_HOST: ${DB_HOST:-primary}
+    user: postgres
+    entrypoint: ["/usr/local/bin/pgbouncer-entrypoint.sh"]
+    ports: ["127.0.0.1:56432:6432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "6432"]
+      interval: 2s
+      retries: 30
+
+  # Independent, writable server for the logical replication drill. It uses the
+  # stock image so that the primary's init script does not run here.
+  subscriber:
+    image: postgres:16-bookworm
+    profiles: ["logical"]
+    environment: *env
+    ports: ["127.0.0.1:55435:5432"]
+    healthcheck: *health
+
+  # Side instance for point-in-time recovery. Archiving stays off so that it
+  # can never write into the primary's backup repository.
+  restore:
+    <<: *image
+    profiles: ["restore"]
+    environment: *env
+    command: ["postgres", "-c", "archive_mode=off"]
+    ports: ["127.0.0.1:55434:5432"]
+    volumes:
+      - restore-data:/var/lib/postgresql/data
+      - backup-repo:/var/lib/pgbackrest
+    healthcheck: *health
+
+volumes:
+  primary-data:
+  replica-data:
+  restore-data:
+  backup-repo:
